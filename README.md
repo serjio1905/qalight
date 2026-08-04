@@ -97,6 +97,9 @@ Supported options:
   the constructor creates the static `QA.reporter` for this page/test.
 - `safeMode` (`boolean`): on an action/assertion failure, pause for manual
   recovery when true; abort the process when false.
+- `debugMode` (`boolean`, default `process.env.QA_DEBUG === "1"`): run the
+  scenario step by step, driven by a human, instead of automatically. See
+  "Debug mode".
 - `recordUserActionsOnPause` (`boolean`, default `true`): while `pause()` holds
   the run, log where the pause happened and every action a human performs in
   the page (click, key, typing, select, drag, scroll, clipboard, navigation).
@@ -127,8 +130,75 @@ const qa = new QA(page, {
     restrictionMapping,
     testInfo,
     safeMode: process.env.QA_SAFE_MODE !== "false",
+    debugMode: process.env.QA_DEBUG === "1",
 });
 ```
+
+## Debug mode
+
+Debug mode runs an **existing** test step by step, driven by a human, so you can
+watch the scenario unfold, poke the application by hand between steps, and see
+what automation missed. Nothing in the spec changes — it is the same test, only
+paced by you.
+
+```bash
+QA_DEBUG=1 npx playwright test path/to/test.spec.js --headed --workers=1
+```
+
+Before every user interaction the run stops, outlines the target element, and an
+in-page panel says what the step is about to do — `Filling "olha" in input
+(Username)` — with buttons and Alt-chord shortcuts:
+
+| Action | Chord | Meaning |
+| --- | --- | --- |
+| Do it | `Alt+Enter` | run the scripted step and move on |
+| I did it myself | `Alt+M` | skip the step — the state **is** advanced |
+| Skip | `Alt+S` | skip the step — the state is **not** advanced |
+| Retry | `Alt+T` | look for the element again (offered when it was not found) |
+| Run to end | `Alt+R` | leave debug mode, finish the test automatically |
+| Stop | `Alt+X` | abort the run |
+
+Chords use `Alt` on purpose: the point of the mode is that you type and click in
+the application by hand, so a bare `Enter` or `S` would fire both the app's
+handler and the panel's. The panel is draggable and collapsible, and its position
+survives navigation.
+
+Only genuine user interactions are gated: `click`, `check`, `fill`, `select`,
+`setDateTime`, `setMonth`, `pressEnter` and `drag`. Everything else — element
+resolution, waits, `qa.api.*` and assertions — runs automatically, and its hints
+appear in the same panel, so an assertion verdict several steps before the
+interesting moment is still visible.
+
+Two behaviours worth knowing:
+
+- **Retry is the reason the mode exists.** When an element cannot be found, the
+  run asks instead of failing. Fix the page by hand — expand a collapsed
+  section, dismiss a modal — press `Alt+T`, and the step resolves again without
+  restarting the test.
+- **A changed target is never used silently.** The element is outlined before you
+  are asked, and that may be minutes before you answer. On *Do it* the step is
+  resolved again and compared by DOM node identity; if the page moved on and it
+  is now a different element, the new one is outlined and you are asked to
+  confirm rather than having the wrong row clicked.
+
+Debug mode is deliberately artifact-free: no reporter attachments, no
+screenshots, no user-action recording. A human is watching the browser, and a
+screenshot per step would make the mode too slow to use. Decisions are echoed to
+stdout only:
+
+```
+[debug] DID: Filling "admin" in input (Password)
+[debug] SKIPPED (state NOT advanced): Clicking on button (Save)
+[debug] DONE BY HAND (state advanced): Selecting in select (Country)
+```
+
+Because it waits for a human, debug mode sets the Playwright test timeout to 0
+and requires a headed browser — it throws when the resolved config says
+`headless: true`, since a headless debug run would just look like a hang.
+
+Note that `playwright test --debug` is a different thing: Playwright's own
+Inspector. This project exposes that as `npm run test:inspector`, and
+`npm run test:debug` for the mode described here.
 
 ## Selector identifiers
 

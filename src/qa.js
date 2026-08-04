@@ -11,6 +11,13 @@ import { WeightPointCalculator } from "./points.js";
 import { ConsoleLogger } from "./console.js";
 import { UserActionRecorder, AI_AGENT_PAUSE_GUIDANCE } from "./user-actions.js";
 import { captureContextVariables, formatContextVariables } from "./context-variables.js";
+import {
+    DebugModeController,
+    DEBUG_DECISION,
+    GATE_DECISIONS,
+    RESOLVE_FAILURE_DECISIONS,
+    MISMATCH_DECISIONS,
+} from "./debug-mode.js";
 
 // How long `_highlight` may wait for its locator to resolve before skipping the highlight.
 // Cosmetic only — see `_highlight` for why it must be bounded.
@@ -31,6 +38,8 @@ export class QA {
     TAGS = TAGS;
 
     static reporter = null;
+    /** Set while any instance runs in debug mode, so `setReporter` cannot re-enable artifacts. */
+    static debugModeActive = false;
 
     /**
      * @param {import('@playwright/test').Page} page
@@ -43,6 +52,9 @@ export class QA {
      * @param {Object} options.restrictionMapping
      * @param {import('@playwright/test').TestInfo} options.testInfo
      * @param {boolean} options.safeMode
+     * @param {boolean} options.debugMode - run the scenario step by step, driven by a human, instead of
+     *   automatically: every user interaction stops and waits for a decision in an in-page panel.
+     *   Defaults to `process.env.QA_DEBUG === "1"`. Produces no reports, screenshots or recordings.
      * @param {boolean} options.recordUserActionsOnPause - log manual user actions performed while `pause()` holds the run (default true)
      * @param {boolean} options.captureContextVariables - read the live variables of the test script at every step, so `showTrace()` can print them (default true)
      * @param {Function} options.apiResponseCallback
@@ -65,6 +77,7 @@ export class QA {
             restrictionMapping: {},
             testInfo: null,
             safeMode: false,
+            debugMode: false,
             consoleLoggerOptions: {
                 warn: true,
                 info: false,
@@ -77,9 +90,22 @@ export class QA {
     ) {
         this._originalOptions = { ...options };
         this.testInfo = options.testInfo || null;
-        if (options.testInfo) {
+        /**
+         * Step-by-step, human-driven run. Resolved before anything else because it overrides several
+         * of the options below.
+         * @type {boolean}
+         */
+        this.debugMode = options.debugMode !== undefined ? !!options.debugMode : process.env.QA_DEBUG === "1";
+        if (options.testInfo && !this.debugMode) {
             QA.reporter = new QAReporter(page, options.testInfo);
         }
+        if (this.debugMode) {
+            // Debug mode produces no artifacts. Dropping the reporter switches off attachments,
+            // screenshots and logs everywhere in one move, because every writer is guarded by
+            // `if (QA.reporter)`. A reporter left over from an earlier test would defeat that.
+            QA.reporter = null;
+        }
+        QA.debugModeActive = this.debugMode;
         /** @type {import('@playwright/test').Page} */
         this.page = page;
         /** @type {boolean} */
@@ -93,10 +119,14 @@ export class QA {
         this.waiter = options.waiter;
         /** @type {boolean} */
         this.withHighlight = options.withHighlight;
+        /**
+         * Forced on in debug mode: the mode *is* the hints, and inheriting a `withHint: false` from
+         * the project would silently turn a debug run into an ordinary automatic one.
+         * @type {boolean}
+         */
+        this.withHint = this.debugMode ? true : options.withHint;
         /** @type {boolean} */
-        this.withHint = options.withHint;
-        /** @type {boolean} */
-        this.withSnapshots = options.withSnapshots;
+        this.withSnapshots = this.debugMode ? false : options.withSnapshots;
         this.restrictionMapping = options.restrictionMapping || {};
         /** @type {Array<{tag: string, identifiers: string[], exceptIdentifiers: string[], index: number}>} */
         this.matchedElements = [];
@@ -111,12 +141,19 @@ export class QA {
 
         this._expect = new ExpectFramework(this);
 
-        this._pauseResolver = null;
+        /**
+         * A stack, not a single slot: in debug mode a step that the human chose to run can fail, and
+         * with `safeMode` on that failure raises a `pause()` while the gate's own promise is still
+         * unresolved. One shared resolver would be overwritten and the gate would hang forever.
+         * @type {Array<{resolve: Function, reason: string, trace: string, context: Object|null}>}
+         */
+        this._pauseFrames = [];
         this._pausedExecutionTrace = null;
         this._pausedReason = null;
         this._aborting = false;
+        /** Debug mode records nothing — see the module docblock in `debug-mode.js`. */
         /** @type {boolean} */
-        this.recordUserActionsOnPause = options.recordUserActionsOnPause !== false;
+        this.recordUserActionsOnPause = this.debugMode ? false : options.recordUserActionsOnPause !== false;
         /** @type {boolean} */
         this.captureContextVariables = options.captureContextVariables !== false;
         /**
@@ -133,10 +170,46 @@ export class QA {
         });
         this.consoleLogger = new ConsoleLogger(page, options.consoleLoggerOptions);
         this.consoleLogger.startLogging();
+        /** @type {DebugModeController | null} */
+        this._debug = null;
+        if (this.debugMode) {
+            // A headless debug run would wait forever for a human who cannot see the panel — the
+            // worst possible failure, because it looks like a hang rather than a mistake. Fail loudly
+            // when the resolved config says headless; only warn when it is unset, since the default
+            // cannot be read reliably from here.
+            const headless = this.testInfo?.project?.use?.headless;
+            if (headless === true) {
+                throw new QAError(
+                    "Debug mode requires a headed browser: it stops and waits for a human at every " +
+                        "user interaction. Run with --headed (or set `headless: false`)."
+                );
+            }
+            if (headless === undefined) {
+                console.warn(
+                    "qalight debug mode: could not confirm the browser is headed. If nothing appears, re-run with --headed."
+                );
+            }
+            this._debug = new DebugModeController(page, { onLog: (message) => console.log(message) });
+            // A human reads the panel and pokes the application by hand, so the run legitimately
+            // stands still for minutes. Playwright's test timeout would kill it mid-thought.
+            // `this.timeout` is left alone: it paces waits and highlights, and is a different knob.
+            try {
+                this.testInfo?.setTimeout(0);
+            } catch (error) {}
+            // Install eagerly so the panel is present from the first step rather than appearing only
+            // once the first gate is reached.
+            this._debug.install().catch(() => {});
+            console.log(
+                "qalight debug mode is ON — the scenario runs step by step and waits for you. " +
+                    "No report, screenshots or recordings are produced."
+            );
+        }
         return this;
     }
 
     _defaultApiResponseCallback(log) {
+        // Debug mode drops the reporter entirely, so there is nothing to write to.
+        if (!QA.reporter) return;
         if (log.status >= 400 && log.status < 500) {
             QA.reporter.log(
                 `API Response: ${log.url} ${log.status} ${log.method}\nBody: ${JSON.stringify(log.body)}\nResponse: ${JSON.stringify(log.response)}`,
@@ -151,6 +224,9 @@ export class QA {
     }
 
     static setReporter(page, testInfo) {
+        // Debug mode is artifact-free by design; an explicit `setReporter` from the project must not
+        // quietly switch reporting back on for the rest of the run.
+        if (QA.debugModeActive) return;
         QA.reporter = new QAReporter(page, testInfo);
     }
 
@@ -266,13 +342,15 @@ export class QA {
     }
 
     async click(double = false) {
+        const step = this._beginStep(() => `Clicking on ${this._describeLastElementInQueue()}`);
         try {
-            await this._executeQueue();
-            await this._showHint(`Clicking on ${this._describeLastElementInQueue()}`, "info");
-            if (double) {
-                await this.currentElement.locator.dblclick();
-            } else {
-                await this.currentElement.locator.click();
+            if (!(await step.resolve())) return this;
+            if (await step.gate()) {
+                if (double) {
+                    await this.currentElement.locator.dblclick();
+                } else {
+                    await this.currentElement.locator.click();
+                }
             }
         } catch (error) {
             if (this.safeMode) {
@@ -288,13 +366,15 @@ export class QA {
     }
 
     async check(value = true) {
+        const step = this._beginStep(() => `Checking ${this._describeLastElementInQueue()}`);
         try {
-            await this._executeQueue();
-            await this._showHint(`Checking ${this._describeLastElementInQueue()}`, "info");
-            if (value) {
-                await this.currentElement.locator.check({ force: true });
-            } else {
-                await this.currentElement.locator.uncheck({ force: true });
+            if (!(await step.resolve())) return this;
+            if (await step.gate()) {
+                if (value) {
+                    await this.currentElement.locator.check({ force: true });
+                } else {
+                    await this.currentElement.locator.uncheck({ force: true });
+                }
             }
         } catch (error) {
             if (!error.message?.includes("did not change its state")) {
@@ -313,21 +393,23 @@ export class QA {
         // In rare cases (e.g. password fields) Playwright's .fill() may only fill the first character.
         // Workaround: clear first, then type char-by-char if .fill() fails.
         // await this.currentElement.locator.fill(""); // Always clear before filling
+        const step = this._beginStep(() => `Filling "${text}" in ${this._describeLastElementInQueue()}`);
         try {
-            await this._executeQueue();
-            await this._showHint(`Filling "${text}" in ${this._describeLastElementInQueue()}`, "info");
-            if (typeof text === "number") text = String(text);
-            await this.currentElement.locator.fill(text);
-            // Check if the fill was successful (compare value)
-            // Only do this for input/textarea elements, skip for others
-            const tagName = await this.currentElement.locator.evaluate((el) => el.tagName.toLowerCase());
-            if (tagName === "input" || tagName === "textarea") {
-                const filledValue = await this.currentElement.locator.inputValue();
-                if (filledValue !== text) {
-                    // Sometimes Playwright or browser (esp. with password fields) only enters the first char
-                    // Fallback: type char by char
-                    await this.currentElement.locator.fill(""); // clear again
-                    await this.currentElement.locator.type(text, { delay: 30 });
+            if (!(await step.resolve())) return this;
+            if (await step.gate()) {
+                if (typeof text === "number") text = String(text);
+                await this.currentElement.locator.fill(text);
+                // Check if the fill was successful (compare value)
+                // Only do this for input/textarea elements, skip for others
+                const tagName = await this.currentElement.locator.evaluate((el) => el.tagName.toLowerCase());
+                if (tagName === "input" || tagName === "textarea") {
+                    const filledValue = await this.currentElement.locator.inputValue();
+                    if (filledValue !== text) {
+                        // Sometimes Playwright or browser (esp. with password fields) only enters the first char
+                        // Fallback: type char by char
+                        await this.currentElement.locator.fill(""); // clear again
+                        await this.currentElement.locator.type(text, { delay: 30 });
+                    }
                 }
             }
         } catch (error) {
@@ -379,10 +461,12 @@ export class QA {
     }
 
     async select(value) {
-        await this._executeQueue();
+        const step = this._beginStep(() => `Selecting in ${this._describeLastElementInQueue()}`);
+        if (!(await step.resolve())) return this;
         try {
-            await this._showHint(`Selecting in ${this._describeLastElementInQueue()}`, "info");
-            await this.currentElement.locator.selectOption(value);
+            if (await step.gate()) {
+                await this.currentElement.locator.selectOption(value);
+            }
         } catch (error) {
             if (this.safeMode) {
                 await this.pause(`Failed to select in ${this._describeLastElementInQueue()}`);
@@ -395,14 +479,16 @@ export class QA {
     }
 
     async setDateTime(yyyy, MM, dd, HH, mm) {
-        await this._executeQueue();
+        const step = this._beginStep(() => `Setting date and time to "${yyyy}-${MM}-${dd} ${HH}:${mm}"`);
+        if (!(await step.resolve())) return this;
         try {
-            await this._showHint(`Setting date and time to "${yyyy}-${MM}-${dd} ${HH}:${mm}"`, "info");
-            let value = `${yyyy}-${MM < 10 ? `0${MM}` : MM}-${dd < 10 ? `0${dd}` : dd}`;
-            if (HH >= 0 && HH < 24 && mm >= 0 && mm < 60) {
-                value += `T${HH < 10 ? `0${HH}` : HH}:${mm < 10 ? `0${mm}` : mm}`;
+            if (await step.gate()) {
+                let value = `${yyyy}-${MM < 10 ? `0${MM}` : MM}-${dd < 10 ? `0${dd}` : dd}`;
+                if (HH >= 0 && HH < 24 && mm >= 0 && mm < 60) {
+                    value += `T${HH < 10 ? `0${HH}` : HH}:${mm < 10 ? `0${mm}` : mm}`;
+                }
+                await this.currentElement.locator.fill(value);
             }
-            await this.currentElement.locator.fill(value);
         } catch (error) {
             if (this.safeMode) {
                 await this.pause(`Failed to set date and time to "${yyyy}-${MM}-${dd} ${HH}:${mm}"`);
@@ -416,12 +502,14 @@ export class QA {
 
     async setMonth(yyyy, month) {
         // for inputs with type="month"
-        await this._executeQueue();
+        const step = this._beginStep(() => `Setting month to "${yyyy}-${month}"`);
+        if (!(await step.resolve())) return this;
         try {
-            await this._showHint(`Setting month to "${yyyy}-${month}"`, "info");
-            // For <input type="month"> the format must be 'YYYY-MM'. Ensure leading zero in month.
-            const monthString = month < 10 ? `0${month}` : `${month}`;
-            await this.currentElement.locator.fill(`${yyyy}-${monthString}`);
+            if (await step.gate()) {
+                // For <input type="month"> the format must be 'YYYY-MM'. Ensure leading zero in month.
+                const monthString = month < 10 ? `0${month}` : `${month}`;
+                await this.currentElement.locator.fill(`${yyyy}-${monthString}`);
+            }
         } catch (error) {
             if (this.safeMode) {
                 await this.pause(`Failed to set month to "${yyyy}-${month}"`);
@@ -515,7 +603,14 @@ export class QA {
     }
 
     async drag(x = 0, y = 0, percentage = false) {
-        await this._executeQueue();
+        let xPixels = x;
+        let yPixels = y;
+        // The description is built after the pixel offsets are known — the closure reads them at the
+        // moment the gate announces the step.
+        const step = this._beginStep(
+            () => `Dragging ${this._describeLastElementInQueue()} to x=${xPixels}px, y=${yPixels}px`
+        );
+        if (!(await step.resolve())) return this;
         try {
             const element = this.currentElement.locator;
             if (!Number.isFinite(x) || !Number.isFinite(y)) {
@@ -523,8 +618,6 @@ export class QA {
                     `Invalid drag coordinates for ${this._describeLastElementInQueue()}: x="${x}", y="${y}". Both values must be finite numbers.`
                 );
             }
-            let xPixels = x;
-            let yPixels = y;
             const box = await element.boundingBox();
             if (!box) {
                 throw new Error(
@@ -535,16 +628,25 @@ export class QA {
                 xPixels = (x / 100) * box.width;
                 yPixels = (y / 100) * box.height;
             }
-            await this._showHint(
-                `Dragging ${this._describeLastElementInQueue()} to x=${xPixels}px, y=${yPixels}px`,
-                "info"
-            );
-            const startX = box.x + box.width / 2;
-            const startY = box.y + box.height / 2;
-            await this.page.mouse.move(startX, startY);
-            await this.page.mouse.down();
-            await this.page.mouse.move(startX + xPixels, startY + yPixels, { steps: 10 });
-            await this.page.mouse.up();
+            const gated = this.debugMode;
+            if (await step.gate()) {
+                // A gated drag waited for a human, who may have scrolled or caused a re-resolve, so
+                // the geometry measured before the gate can no longer be trusted.
+                let dragBox = box;
+                if (gated) {
+                    dragBox = (await this.currentElement.locator.boundingBox()) || box;
+                    if (percentage) {
+                        xPixels = (x / 100) * dragBox.width;
+                        yPixels = (y / 100) * dragBox.height;
+                    }
+                }
+                const startX = dragBox.x + dragBox.width / 2;
+                const startY = dragBox.y + dragBox.height / 2;
+                await this.page.mouse.move(startX, startY);
+                await this.page.mouse.down();
+                await this.page.mouse.move(startX + xPixels, startY + yPixels, { steps: 10 });
+                await this.page.mouse.up();
+            }
         } catch (error) {
             const errorMessage = `Failed to drag ${this._describeLastElementInQueue()}: ${error.message}`;
             if (this.safeMode) {
@@ -615,10 +717,12 @@ export class QA {
     }
 
     async pressEnter() {
-        await this._executeQueue();
+        const step = this._beginStep(() => `Pressing Enter on ${this._describeLastElementInQueue()}`);
+        if (!(await step.resolve())) return this;
         try {
-            await this._showHint(`Pressing Enter on ${this._describeLastElementInQueue()}`, "info");
-            await this.currentElement.locator.press("Enter");
+            if (await step.gate()) {
+                await this.currentElement.locator.press("Enter");
+            }
         } catch (error) {
             if (this.safeMode) {
                 await this.pause(`Failed to press Enter on ${this._describeLastElementInQueue()}`);
@@ -1053,6 +1157,243 @@ export class QA {
     }
 
     /**
+     * Opens a gated step. Must be called as the first statement of an interaction method, while the
+     * call is still synchronous with the spec: `_executeQueue()` empties `this.queue` as it resolves,
+     * so the only chance to snapshot what the step was asked to find is before it runs.
+     *
+     * Outside debug mode the returned handle is a pass-through and behaves exactly as the plain
+     * `_executeQueue()` / `_showHint()` pair it replaces.
+     *
+     * @param {() => string} describe - builds the step description; called after resolution, so it can
+     *   use `_describeLastElementInQueue()`
+     * @returns {{resolve: () => Promise<boolean>, gate: () => Promise<boolean>}} `resolve` finds the
+     *   target and returns false if the human chose to skip the step; `gate` announces the step and
+     *   returns whether the scripted action should actually run.
+     */
+    _beginStep(describe) {
+        const snapshot = this.debugMode
+            ? { queue: [...this.queue], parentElement: this.parentElement, described: null }
+            : null;
+        return {
+            resolve: async () => await this._resolveStep(snapshot),
+            gate: async () => await this._gateStep(describe, snapshot),
+        };
+    }
+
+    /** Restores the queue captured by `_beginStep` so the step can be resolved again. */
+    _restoreSnapshot(snapshot) {
+        this.queue = [...snapshot.queue];
+        this.parentElement = snapshot.parentElement;
+    }
+
+    /**
+     * Resolves the step's target. In debug mode a failure becomes a question with a Retry, so the
+     * human can fix the page by hand — expand a collapsed section, dismiss a modal — and look again
+     * without restarting the test. This is the main reason the mode exists.
+     * @returns {Promise<boolean>} false when the human chose to skip the step entirely
+     */
+    async _resolveStep(snapshot) {
+        if (!this.debugMode || !this._debug) {
+            await this._executeQueue();
+            return true;
+        }
+        // eslint-disable-next-line no-constant-condition
+        while (true) {
+            try {
+                await this._executeQueue();
+                return true;
+            } catch (error) {
+                const description = this._describeLastElementInQueue();
+                const decision = await this._debug.askDecision(
+                    `Could not find ${description}.\nFix the page by hand if you can, then Retry.`,
+                    "error",
+                    RESOLVE_FAILURE_DECISIONS
+                );
+                if (decision === DEBUG_DECISION.RETRY) {
+                    this._restoreSnapshot(snapshot);
+                    continue;
+                }
+                if (decision === DEBUG_DECISION.SKIP) {
+                    this._debug.log(`[debug] SKIPPED (not found): ${description}`);
+                    return false;
+                }
+                if (decision === DEBUG_DECISION.RUN_TO_END) {
+                    await this._leaveDebugMode();
+                    // Hand the failure back to the normal machinery, which pauses or aborts per
+                    // `safeMode` exactly as it would in an ordinary run.
+                    throw error;
+                }
+                await this.abort(`Stopped in debug mode: could not find ${description}`);
+                return false;
+            }
+        }
+    }
+
+    /**
+     * Announces the step and, in debug mode, waits for the human to decide.
+     * @returns {Promise<boolean>} whether the scripted action should run
+     */
+    async _gateStep(describe, snapshot) {
+        const description = describe();
+        if (!this.debugMode || !this._debug) {
+            await this._showHint(description, "info");
+            return true;
+        }
+        if (snapshot) snapshot.described = description;
+
+        await this._debug.markTarget(this.currentElement?.locator);
+        // Pin the node that is being highlighted, before the human is asked. A Locator is a lazy
+        // query, so reading it again after the pause would re-run against whatever the DOM holds by
+        // then and always look unchanged — the handle is what makes "is this still the element I was
+        // shown?" answerable at all.
+        if (snapshot) snapshot.shownNode = await this._elementHandle(this.currentElement?.locator);
+
+        const decision = await this._debug.askDecision(description, "info", GATE_DECISIONS);
+
+        switch (decision) {
+            case DEBUG_DECISION.DO:
+                return await this._confirmTargetAndRun(description, snapshot);
+            case DEBUG_DECISION.MANUAL:
+                await this._releaseShownNode(snapshot);
+                await this._debug.clearTarget();
+                this._debug.log(`[debug] DONE BY HAND (state advanced): ${description}`);
+                return false;
+            case DEBUG_DECISION.SKIP:
+                await this._releaseShownNode(snapshot);
+                await this._debug.clearTarget();
+                this._debug.log(`[debug] SKIPPED (state NOT advanced): ${description}`);
+                return false;
+            case DEBUG_DECISION.RUN_TO_END:
+                await this._releaseShownNode(snapshot);
+                this._debug.log(`[debug] RUN TO END from: ${description}`);
+                await this._leaveDebugMode();
+                await this._showHint(description, "info");
+                return true;
+            default:
+                await this._releaseShownNode(snapshot);
+                await this.abort(`Stopped in debug mode at: ${description}`);
+                return false;
+        }
+    }
+
+    /** Drops the pinned node from `_gateStep`, whatever the step's outcome. */
+    async _releaseShownNode(snapshot) {
+        if (!snapshot?.shownNode) return;
+        const handle = snapshot.shownNode;
+        snapshot.shownNode = null;
+        try {
+            await handle.dispose();
+        } catch (error) {}
+    }
+
+    /**
+     * Re-resolves the target before acting on it. The element was found and outlined before the human
+     * was asked, and that was minutes ago — they may have navigated, re-sorted a grid or reloaded, so
+     * the resolved locator can be detached or now point at a different row. Acting on a stale locator
+     * would be worse than failing, so a changed target is reported and confirmed rather than used.
+     * @returns {Promise<boolean>} whether the scripted action should run
+     */
+    async _confirmTargetAndRun(description, snapshot) {
+        await this._debug.clearTarget();
+        // Captured in `_gateStep` at the moment this element was outlined — not re-read here, which
+        // would just return whatever matches now.
+        const previous = snapshot?.shownNode || null;
+
+        let changed = false;
+        if (snapshot && snapshot.queue.length > 0) {
+            this._restoreSnapshot(snapshot);
+            try {
+                await this._executeQueue();
+            } catch (error) {
+                await this._releaseShownNode(snapshot);
+                this._debug.log(`[debug] target vanished before it could be used: ${description}`);
+                const retry = await this._debug.askDecision(
+                    `${description}\n\nThe element is gone now — it could not be found again.`,
+                    "error",
+                    RESOLVE_FAILURE_DECISIONS
+                );
+                if (retry === DEBUG_DECISION.RETRY) return await this._confirmTargetAndRun(description, snapshot);
+                if (retry === DEBUG_DECISION.RUN_TO_END) {
+                    await this._leaveDebugMode();
+                    throw error;
+                }
+                if (retry === DEBUG_DECISION.SKIP) return false;
+                await this.abort(`Stopped in debug mode: ${description}`);
+                return false;
+            }
+            const current = await this._elementHandle(this.currentElement?.locator);
+            changed = !(await this._isSameNode(previous, current));
+            await this._releaseShownNode(snapshot);
+            if (current) await current.dispose().catch(() => {});
+        } else {
+            await this._releaseShownNode(snapshot);
+        }
+
+        if (!changed) {
+            this._debug.log(`[debug] DID: ${description}`);
+            await this._showHint(description, "info");
+            return true;
+        }
+
+        // Different element than the one that was outlined — show the new one and ask again.
+        await this._debug.markTarget(this.currentElement?.locator);
+        const decision = await this._debug.askDecision(
+            `${description}\n\nThe page changed: this is now a DIFFERENT element than the one highlighted before. The new target is outlined — confirm only if it is right.`,
+            "warning",
+            MISMATCH_DECISIONS
+        );
+        await this._debug.clearTarget();
+        if (decision === DEBUG_DECISION.DO) {
+            this._debug.log(`[debug] DID (on re-resolved element): ${description}`);
+            await this._showHint(description, "info");
+            return true;
+        }
+        if (decision === DEBUG_DECISION.MANUAL) {
+            this._debug.log(`[debug] DONE BY HAND (state advanced): ${description}`);
+            return false;
+        }
+        if (decision === DEBUG_DECISION.SKIP) {
+            this._debug.log(`[debug] SKIPPED (state NOT advanced): ${description}`);
+            return false;
+        }
+        await this.abort(`Stopped in debug mode at: ${description}`);
+        return false;
+    }
+
+    /**
+     * @param {import('@playwright/test').Locator} locator
+     * @returns {Promise<import('@playwright/test').ElementHandle | null>}
+     */
+    async _elementHandle(locator) {
+        if (!locator) return null;
+        try {
+            return await locator.elementHandle({ timeout: 2000 });
+        } catch (error) {
+            return null;
+        }
+    }
+
+    /** Compares two handles by DOM node identity, so a detached element never counts as the same. */
+    async _isSameNode(first, second) {
+        if (!first || !second) return false;
+        try {
+            return await this.page.evaluate(([a, b]) => a === b, [first, second]);
+        } catch (error) {
+            // Could not compare — treat as changed, so the human is asked instead of acting blindly.
+            return false;
+        }
+    }
+
+    /** Hands control back to the automation for the rest of the test. */
+    async _leaveDebugMode() {
+        this.debugMode = false;
+        QA.debugModeActive = false;
+        const debug = this._debug;
+        this._debug = null;
+        if (debug) await debug.dispose();
+    }
+
+    /**
      * Pause the test execution and show a hint with the given text, buttons and type.
      * @param {string} text - The text to show in the hint.
      * @param {Array<{ text: string, onClick: () => void }>} buttons - The buttons to show in the hint.
@@ -1084,24 +1425,29 @@ export class QA {
         this._pausedStepContext = this._lastStepContext;
         this._pausedExecutionTrace = this._buildExecutionTrace(text, traceDetails);
         return new Promise(async (resolve) => {
+            this._pauseFrames.push({
+                resolve,
+                reason: text,
+                trace: this._pausedExecutionTrace,
+                context: this._pausedStepContext,
+            });
             await this._startUserActionRecording(text);
             await this._showHint(text, type, buttons);
-            // setTimeout(() => {
-            //     if (this._pauseResolver) {
-            //         this._showHint(text, type, buttons);
-            //     }
-            // }, 2000);
-            this._pauseResolver = resolve;
         });
     }
 
     continue() {
-        if (this._pauseResolver) {
-            this._logPauseRelease();
-            this._hideHint();
-            this._pauseResolver();
-            this._pauseResolver = null;
-        }
+        const frame = this._pauseFrames.pop();
+        if (!frame) return;
+        this._logPauseRelease();
+        // Restore the enclosing pause's diagnostics, if this pause was nested inside another one, so
+        // `showTrace()` and a later release keep describing the pause that is actually still held.
+        const parent = this._pauseFrames[this._pauseFrames.length - 1] || null;
+        this._pausedReason = parent?.reason || null;
+        this._pausedExecutionTrace = parent?.trace || null;
+        this._pausedStepContext = parent?.context || null;
+        this._hideHint();
+        frame.resolve();
     }
 
     /**
@@ -1269,10 +1615,15 @@ export class QA {
             } catch (error) {}
         }
 
-        this.continue();
+        // Drain the whole stack: aborting must release every held pause, not just the innermost one,
+        // or an enclosing gate would keep the process alive after the run is over.
+        while (this._pauseFrames.length > 0) this.continue();
         await this._showHint(msg, "error");
         await this.waitFor(2000, false);
         this._hideHint();
+        // After the message has been shown, not before — disposing first would leave nowhere to
+        // render it in debug mode.
+        if (this._debug) await this._debug.dispose();
         if (typeof process !== "undefined" && typeof process.exit === "function") {
             process.exit(1);
         } else {
@@ -1589,6 +1940,25 @@ export class QA {
     }
 
     async _showHint(text = "", type = "info", buttons = []) {
+        if (this.debugMode && this._debug) {
+            // In debug mode the panel is the only surface, so every hint the framework emits — waits,
+            // resolution retries, assertion verdicts — lands there instead of in the transient bar.
+            if (buttons.length > 0) {
+                // A caller with its own buttons is holding the run (this is how `pause()` arrives
+                // here), so those buttons have to be reachable from the panel.
+                //
+                // Re-present until the pause is actually released: not every button releases it —
+                // "Show trace in console" only prints — and answering a question clears the panel's
+                // buttons, which would otherwise strand a still-held pause with nothing to click.
+                const heldFrames = this._pauseFrames.length;
+                do {
+                    await this._debug.presentButtons(text, type, buttons);
+                } while (heldFrames > 0 && this._pauseFrames.length >= heldFrames && !this._aborting);
+            } else {
+                await this._debug.setStatus(text, type);
+            }
+            return;
+        }
         if (!this.withHint) return;
         const colors = {
             info: "blue",
@@ -1655,6 +2025,9 @@ export class QA {
     }
 
     async _hideHint() {
+        // The debug panel is permanent and swaps its content instead of hiding: with eight gated
+        // methods, hiding between steps would flicker it on and off and burn `waitFor(200)` each time.
+        if (this.debugMode) return;
         if (!this.withHint) return;
         try {
             const hintPopupElementWrapper = await this.page.$("#qa-hint-popup-wrapper");
